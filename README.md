@@ -1,2 +1,39 @@
-# pathtracingcraft
-A lightweight, hardware-flexible path tracing engine for Minecraft, optimized to run smoothly across various devices.
+# PathtracingCraft 0.1.3（試作版）— Minecraft 26.4 / Fabric
+
+**0.1.3 の修正（花・水中）はゲーム内で未確認です。**
+シェーダーは別のテストプログラムで描画を確認しています。
+
+## ビルド
+このフォルダーで `gradle build` を実行（初回はネット接続が必要）。
+`build/libs/pathtracingcraft-0.1.3.jar` を `mods` に入れます。
+
+## 必要なもの
+- Fabric Loader 0.20.1 以上、Fabric API 0.169.4+26.4
+- `SPBR-23_1.zip` を `resourcepacks` に入れて有効化
+
+## ゲーム内の設定
+- ビデオ設定の Graphics API を **OpenGL** にする（Vulkan では動きません）
+- 「視点の揺れ」を OFF（ON だと影や輪郭がずれます）
+- 「透明度の改善 (Improved Transparency)」を OFF
+- O キー: 設定画面 / K キー: ON・OFF
+
+## 設定
+| 項目 | 内容 |
+|---|---|
+| プリセット | 低 35% / 中 50% / 高 67% の解像度。反射回数、光源数、探索距離も変化 |
+| フレームスキップ | 3フレームに1回だけ計算し、間は前の結果を視点に合わせて再利用 |
+| アップスケーリング | OFF は等倍で計算（非常に重い） |
+| 視差 | LabPBR の高さマップで凹凸の奥行きと影を表示（32ブロック以内） |
+| 解像度の自動調整 | 35FPS を目安に内部解像度を増減 |
+
+## できないこと（現状）
+- 通常の立方体、ハーフ、階段などだけがレイトレース対象。フェンス、草、松明などは通常描画に照明を重ねる
+- エンティティの影と映り込みは箱の形。エンティティとアイテムの PBR は未対応
+- 連結ガラス(CTM)、雲、霧、光の筋は未対応
+- バイオームの色は固定
+- レイトレース範囲はカメラ周辺の 128×128×128 ブロック
+- パーティクルや天気が消える場合がある
+- C 言語は不使用（重い処理は GPU のシェーダーで行うため）
+
+## うまく動かないとき
+`gradle build` のエラー全文、または `logs/latest.log` の `PathtracingCraft` の行を送ってください。

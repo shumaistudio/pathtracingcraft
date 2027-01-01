@@ -1,0 +1,468 @@
+#version 430
+layout(local_size_x=8, local_size_y=8) in;
+
+struct Mat { uint face[6]; uint flags; uint emit; uint box[4]; };
+struct Light { vec4 pos; vec4 color; };
+struct Box { vec4 mn; vec4 mx; };
+layout(std430,binding=0) readonly buffer Mats { Mat mats[]; };
+layout(std430,binding=1) readonly buffer Lights { Light lights[]; };
+layout(std430,binding=2) readonly buffer Ents { Box ents[]; };
+
+layout(binding=0) uniform usampler3D uVox;
+layout(binding=1) uniform usampler3D uBrick;
+layout(binding=2) uniform sampler2DArray uAlbedo;
+layout(binding=3) uniform sampler2DArray uNormal;
+layout(binding=4) uniform sampler2DArray uSpec;
+layout(binding=5) uniform sampler2D uColor;
+layout(binding=6) uniform sampler2D uDepth;
+layout(binding=7) uniform sampler2D hIrr;
+layout(binding=8) uniform sampler2D hSpec;
+layout(binding=9) uniform sampler2D hGeo;
+
+layout(rgba16f,binding=0) uniform writeonly image2D oIrr;
+layout(rgba16f,binding=1) uniform writeonly image2D oSpec;
+layout(rgba16f,binding=2) uniform writeonly image2D oAlb;
+layout(rgba32f,binding=3) uniform writeonly image2D oGeo;
+
+uniform vec3 uCam, uFwd, uRight, uUp;      // camera relative to window origin; right/up scaled by tan(fov/2)
+uniform vec3 uPCam, uPFwd, uPRight, uPUp;  // previous camera, same space
+uniform ivec3 uWrap;                       // window origin & 127
+uniform vec3 uSunDir, uSunCol, uSkyCol;
+uniform int uFrame, uLights, uEnts, uBounces, uSteps, uParallax;
+uniform float uDarkY, uUnderwater, uReset;
+
+const int N = 128;
+const float PI = 3.14159265;
+// flags
+const uint F_GLASS=1u, F_WATER=2u, F_CUTOUT=4u, F_TINT=8u, F_LIGHT=16u, F_SHAPE=32u, F_TWOBOX=64u;
+
+uint seed;
+float rnd(){ seed = seed*747796405u+2891336453u; uint w=((seed>>((seed>>28)+4u))^seed)*277803737u; return float((w>>22)^w)/4294967296.0; }
+vec3 lin(vec3 c){ return pow(c, vec3(2.2)); }
+float luma(vec3 c){ return dot(c, vec3(.2126,.7152,.0722)); }
+
+uint voxel(ivec3 c){ return texelFetch(uVox, (c+uWrap)&(N-1), 0).r; }
+
+const float WATER_TOP = 8.0/9.0; // vanilla height of a water surface
+bool isWater(uint m){ return m!=0u && (mats[m].flags&F_WATER)!=0u; }
+bool surfaceCell(ivec3 c, uint m){ return isWater(m) && voxel(c+ivec3(0,1,0))!=m; }
+
+// small moving waves; they flatten with distance to avoid noise
+vec3 waveNormal(vec2 w, float dist){
+  float tm=float(uFrame)*0.04, a=1.0/(1.0+dist*0.08);
+  return normalize(vec3((0.045*cos(w.x*2.1+tm)+0.03*cos(w.y*3.7-tm*1.3)+0.02*cos((w.x+w.y)*5.3+tm*1.7))*a, 1.0,
+                        (0.045*sin(w.y*1.9+tm*0.8)+0.03*sin(w.x*3.1+tm)+0.02*sin((w.x-w.y)*4.7-tm*1.1))*a));
+}
+
+struct Hit { float t; vec3 n; uint mat; ivec3 cell; int ent; };
+
+bool slab(vec3 ro, vec3 inv, vec3 mn, vec3 mx, out float tn, out vec3 n){
+  vec3 a=(mn-ro)*inv, b=(mx-ro)*inv, lo=min(a,b), hi=max(a,b);
+  tn=max(max(lo.x,lo.y),lo.z); float tf=min(min(hi.x,hi.y),hi.z);
+  n = lo.x>=tn ? vec3(-sign(inv.x),0,0) : lo.y>=tn ? vec3(0,-sign(inv.y),0) : vec3(0,0,-sign(inv.z));
+  return tf>=max(tn,0.0);
+}
+vec3 unpackBox(uint v){ return vec3(v&255u, (v>>8)&255u, (v>>16)&255u)/16.0; }
+
+vec2 faceUV(vec3 p, vec3 n){
+  vec3 f=fract(p - n*0.001);
+  if(abs(n.y)>.5) return vec2(f.x, f.z);
+  if(abs(n.x)>.5) return vec2(n.x>0. ? 1.-f.z : f.z, 1.-f.y);
+  return vec2(n.z>0. ? f.x : 1.-f.x, 1.-f.y);
+}
+int faceIndex(vec3 n){ return n.y>.5?0 : n.y<-.5?1 : n.z<-.5?2 : n.z>.5?3 : n.x<-.5?4 : 5; }
+
+// medium != 0: ray is inside that transparent material and stops where it leaves it
+Hit trace(vec3 ro, vec3 rd, float tmax, uint medium, bool useEnts){
+  Hit h; h.t=tmax; h.mat=0u; h.ent=-1; h.n=vec3(0); h.cell=ivec3(-999);
+  rd = mix(rd, vec3(1e-6), lessThan(abs(rd), vec3(1e-6)));
+  vec3 inv=1.0/rd;
+  ivec3 c=ivec3(floor(ro)), s=ivec3(sign(rd));
+  vec3 tD=abs(inv);
+  vec3 tM=(vec3(c)+max(sign(rd),0.0)-ro)*inv;
+  float t=0.0; vec3 n=-sign(rd)*vec3(abs(rd.x)>=max(abs(rd.y),abs(rd.z)), abs(rd.y)>abs(rd.x)&&abs(rd.y)>=abs(rd.z), abs(rd.z)>abs(rd.x)&&abs(rd.z)>abs(rd.y));
+  for(int i=0;i<uSteps && t<tmax;i++){
+    if(any(lessThan(c,ivec3(0)))||any(greaterThanEqual(c,ivec3(N)))) break;
+    if(medium==0u && texelFetch(uBrick, ((c+uWrap)&(N-1))>>4, 0).r==0u){
+      // skip an empty 16^3 brick
+      ivec3 b=(c>>4)<<4;
+      vec3 te=(vec3(b)+16.0*max(sign(rd),0.0)-ro)*inv;
+      float tx=min(min(te.x,te.y),te.z);
+      n = te.x<=tx ? vec3(-s.x,0,0) : te.y<=tx ? vec3(0,-s.y,0) : vec3(0,0,-s.z);
+      t=tx; c=ivec3(floor(ro+rd*(t+0.001)));
+      tM=(vec3(c)+max(sign(rd),0.0)-ro)*inv;
+      continue;
+    }
+    uint m=voxel(c);
+    if(m==medium && m!=0u && rd.y>0.0 && surfaceCell(c,m)){
+      float ts=(float(c.y)+WATER_TOP-ro.y)*inv.y;
+      if(ts<=min(min(tM.x,tM.y),tM.z)){ h.t=max(ts,t); h.n=vec3(0,-1,0); h.mat=0u; h.cell=c+ivec3(0,1,0); break; }
+    }
+    if(medium!=0u && m!=medium && (m==0u || (mats[m].flags&(F_GLASS|F_WATER))!=0u)){
+      h.t=t; h.n=n; h.mat=m; h.cell=c; break;
+    } else if(m!=0u && m!=medium){
+      Mat mt=mats[m];
+      float th=t; vec3 nh=n; bool ok=true;
+      if((mt.flags&F_SHAPE)!=0u){
+        ok=false; th=1e9;
+        int boxes=(mt.flags&F_TWOBOX)!=0u?2:1;
+        for(int k=0;k<boxes;k++){
+          float tn; vec3 bn;
+          if(slab(ro,inv,vec3(c)+unpackBox(mt.box[k*2]),vec3(c)+unpackBox(mt.box[k*2+1]),tn,bn) && tn<th && tn>=0.0){ th=tn; nh=bn; ok=true; }
+        }
+      }
+      if(surfaceCell(c,m)){
+        float tn; vec3 bn;
+        ok=slab(ro,inv,vec3(c),vec3(c)+vec3(1,WATER_TOP,1),tn,bn) && tn<tmax;
+        if(ok){ th=max(tn,0.0); nh=tn>0.0?bn:n; }
+      }
+      if(ok && (mt.flags&F_CUTOUT)!=0u){
+        vec3 p=ro+rd*(th+0.001);
+        ok = textureLod(uAlbedo, vec3(faceUV(p+nh*0.001,nh), mt.face[faceIndex(nh)]),0.0).a>0.5;
+      }
+      if(ok && th<tmax){ h.t=th; h.n=nh; h.mat=m; h.cell=c; break; }
+    }
+    if(tM.x<tM.y && tM.x<tM.z){ t=tM.x; tM.x+=tD.x; c.x+=s.x; n=vec3(-s.x,0,0); }
+    else if(tM.y<tM.z){ t=tM.y; tM.y+=tD.y; c.y+=s.y; n=vec3(0,-s.y,0); }
+    else { t=tM.z; tM.z+=tD.z; c.z+=s.z; n=vec3(0,0,-s.z); }
+  }
+  if(useEnts) for(int i=0;i<uEnts;i++){
+    vec3 mn=ents[i].mn.xyz, mx=ents[i].mx.xyz; float tn; vec3 bn;
+    if(all(greaterThan(ro,mn-0.05))&&all(lessThan(ro,mx+0.05))) continue; // do not self-shadow
+    if(slab(ro,inv,mn,mx,tn,bn) && tn>0.0 && tn<h.t){ h.t=tn; h.n=bn; h.ent=i; h.mat=0u; }
+  }
+  return h;
+}
+bool isHit(Hit h){ return h.mat!=0u || h.ent>=0; }
+
+vec3 sky(vec3 p, vec3 d){
+  if(p.y + d.y*32.0 < uDarkY) return vec3(0.002); // leaving the window deep underground
+  vec3 c=mix(uSkyCol*1.5+vec3(.02), uSkyCol*0.6, clamp(d.y,0.,1.));
+  if(d.y<0.) c*=0.3;
+  float s=dot(d,uSunDir);
+  if(s>0.9995) c+=uSunCol*12.0;
+  return c;
+}
+
+bool opaque(Hit h){ return h.mat!=0u && (mats[h.mat].flags&(F_GLASS|F_WATER))==0u; }
+
+vec3 transmittance(vec3 ro, vec3 rd, float tmax, ivec3 target){
+  vec3 T=vec3(1);
+  for(int i=0;i<6;i++){
+    Hit h=trace(ro,rd,tmax,0u,true);
+    if(!isHit(h) || h.cell==target) return T;
+    if(h.ent>=0) return vec3(0);
+    uint f=mats[h.mat].flags;
+    if((f&(F_GLASS|F_WATER))==0u) return vec3(0);
+    vec3 col = lin(textureLod(uAlbedo,vec3(.5,.5,mats[h.mat].face[0]),8.0).rgb);
+    T *= (f&F_WATER)!=0u ? vec3(.75,.88,.95) : mix(vec3(1), col/max(max(col.r,max(col.g,col.b)),1e-3), 0.9)*0.92;
+    // move to where the ray leaves this medium
+    vec3 p=ro+rd*(h.t+0.002);
+    Hit e=trace(p,rd,tmax-h.t,h.mat,false);
+    float adv=h.t+0.002+e.t+0.001;
+    if(adv>=tmax) return T;
+    ro+=rd*adv; tmax-=adv;
+  }
+  return T*0.5;
+}
+
+// direct light (irradiance / PI) from sun and one importance-chosen block light
+vec3 direct(vec3 p, vec3 n, out vec3 sunVis){
+  vec3 L=vec3(0); sunVis=vec3(0);
+  float ndl=dot(n,uSunDir);
+  if(ndl>0.0 && luma(uSunCol)>0.001){
+    vec3 d=normalize(uSunDir + (vec3(rnd(),rnd(),rnd())-0.5)*0.012);
+    sunVis=transmittance(p,d,120.0,ivec3(-999));
+    L+=uSunCol*ndl*sunVis;
+  }
+  if(uLights>0){
+    float wsum=0.0, wsel=0.0; vec3 csel=vec3(0), dsel=vec3(0); float distSel=0.0; ivec3 tgt=ivec3(0);
+    const int K=8;
+    for(int i=0;i<K;i++){
+      int j=min(int(rnd()*float(uLights)),uLights-1);
+      vec3 lp=lights[j].pos.xyz + (vec3(rnd(),rnd(),rnd())-0.5)*lights[j].pos.w;
+      vec3 d=lp-p; float r2=dot(d,d), r=sqrt(r2); d/=r;
+      float fall=clamp(1.0-pow(r/18.0,4.0),0.0,1.0);
+      vec3 c=lights[j].color.rgb*lights[j].color.a*max(dot(n,d),0.0)*fall/(r2+0.6);
+      float w=luma(c); wsum+=w;
+      if(w>0.0 && rnd()*wsum<w){ wsel=w; csel=c; dsel=d; distSel=r; tgt=ivec3(floor(lights[j].pos.xyz)); }
+    }
+    if(wsel>0.0) L+=csel*(wsum/float(K))*float(uLights)/wsel * transmittance(p,dsel,distSel,tgt);
+  }
+  return L;
+}
+
+struct Surf { vec3 alb; vec3 f0; float rough; float emis; vec3 n; float ao; float metal; };
+
+Surf surface(Hit h, vec2 uv, vec3 rd){
+  Surf s; s.n=h.n;
+  if(h.ent>=0){ s.alb=vec3(.25); s.f0=vec3(.04); s.rough=.9; s.emis=0.; s.ao=1.; s.metal=0.; return s; }
+  Mat mt=mats[h.mat];
+  float layer=float(mt.face[faceIndex(h.n)]);
+  vec4 a=textureLod(uAlbedo,vec3(uv,layer),0.0);
+  vec4 nt=textureLod(uNormal,vec3(uv,layer),0.0);
+  vec4 sp=textureLod(uSpec,vec3(uv,layer),0.0);
+  s.alb=lin(a.rgb);
+  if((mt.flags&F_TINT)!=0u) s.alb*=lin(vec3(.57,.74,.35));
+  // LabPBR
+  vec2 xy=nt.rg*2.0-1.0; float z=sqrt(max(0.0,1.0-dot(xy,xy)));
+  vec3 T = abs(h.n.y)>.5 ? vec3(1,0,0) : abs(h.n.x)>.5 ? vec3(0,0,-sign(h.n.x)) : vec3(sign(h.n.z),0,0);
+  vec3 B = abs(h.n.y)>.5 ? vec3(0,0,1) : vec3(0,-1,0); // texture "down"
+  s.n=normalize(T*xy.x + B*xy.y + h.n*max(z,0.05));
+  if(dot(s.n,-rd)<0.05) s.n=h.n;
+  s.ao=nt.b;
+  s.rough=max(pow(1.0-sp.r,2.0),0.02);
+  int g=int(sp.g*255.0+0.5);
+  s.metal = g>=230 ? 1.0 : 0.0;
+  s.f0 = g>=230 ? s.alb : vec3(max(float(g)/255.0,0.02));
+  float e=sp.a*255.0;
+  s.emis = e<254.5 ? e/254.0 : 0.0;
+  if(s.emis==0.0 && (mt.flags&F_LIGHT)!=0u) s.emis=float(mt.emit>>24)/255.0*smoothstep(.2,.8,luma(a.rgb));
+  return s;
+}
+
+void basis(vec3 n, out vec3 t, out vec3 b){ t=normalize(abs(n.y)<.9?cross(n,vec3(0,1,0)):cross(n,vec3(1,0,0))); b=cross(n,t); }
+vec3 cosineDir(vec3 n){ vec3 t,b; basis(n,t,b); float r=sqrt(rnd()), a=2.*PI*rnd(); return normalize(t*r*cos(a)+b*r*sin(a)+n*sqrt(max(0.,1.-r*r))); }
+vec3 ggxDir(vec3 n, vec3 v, float rough){
+  vec3 t,b; basis(n,t,b); float a=rough, u=rnd()*0.9, phi=2.*PI*rnd();
+  float ct=sqrt((1.-u)/(1.+(a*a-1.)*u)), st=sqrt(max(0.,1.-ct*ct));
+  vec3 hh=normalize(t*st*cos(phi)+b*st*sin(phi)+n*ct);
+  return reflect(-v,hh);
+}
+vec3 fresnel(vec3 f0, float c){ return f0+(1.-f0)*pow(1.-clamp(c,0.,1.),5.); }
+
+// LabPBR height: _n alpha, 1 = block face, 0 = a quarter block deep
+const float POM_DEPTH=0.25;
+float depthAt(vec2 uv, float layer){ return (1.0-textureLod(uNormal,vec3(fract(uv),layer),0.0).a)*POM_DEPTH; }
+vec2 tangent(vec3 d, vec3 n){
+  vec3 T = abs(n.y)>.5 ? vec3(1,0,0) : abs(n.x)>.5 ? vec3(0,0,-sign(n.x)) : vec3(sign(n.z),0,0);
+  vec3 B = abs(n.y)>.5 ? vec3(0,0,1) : vec3(0,-1,0);
+  return vec2(dot(d,T),dot(d,B));
+}
+// march into the height field; returns the texture coordinate that is really visible
+vec2 parallax(vec2 uv, vec3 rd, vec3 n, float layer, out float depth){
+  float dz=max(-dot(rd,n),0.08);
+  vec2 slope=tangent(rd,n)/dz;
+  float step_=POM_DEPTH/float(uParallax);
+  depth=0.0;
+  for(int i=0;i<=uParallax;i++){
+    vec2 q=uv+slope*depth;
+    float d=depthAt(q,layer);
+    if(depth>=d-1e-4) return fract(q);
+    depth+=step_;
+  }
+  depth=POM_DEPTH;
+  return fract(uv+slope*depth);
+}
+// is the sun hidden by a higher part of the same texture?
+bool parallaxShadow(vec2 uv, float depth, vec3 n, float layer){
+  float dz=dot(uSunDir,n);
+  if(depth<0.004 || dz<=0.02) return false;
+  vec2 slope=tangent(uSunDir,n)/max(dz,0.15);
+  for(int i=1;i<=12;i++){
+    float up=depth*float(i)/12.0;
+    if(depthAt(uv+slope*up,layer) < depth-up-0.004) return true;
+  }
+  return false;
+}
+
+// radiance seen along a secondary ray
+vec3 radiance(vec3 ro, vec3 rd, int bounces, bool showEmitters){
+  vec3 L=vec3(0), T=vec3(1);
+  int passes=0;
+  for(int b=0;b<=bounces;b++){
+    Hit h=trace(ro,rd,120.0,0u,true);
+    if(!isHit(h)){ L+=T*sky(ro,rd); break; }
+    vec3 p=ro+rd*h.t;
+    if(h.ent<0 && (mats[h.mat].flags&(F_GLASS|F_WATER))!=0u){ // pass through, tinted
+      bool water=(mats[h.mat].flags&F_WATER)!=0u;
+      vec3 col=lin(textureLod(uAlbedo,vec3(.5,.5,mats[h.mat].face[0]),8.0).rgb);
+      vec3 q=p+rd*0.002;
+      Hit e=trace(q,rd,64.0,h.mat,false);
+      T*=water ? exp(-min(e.t,32.0)*vec3(.12,.04,.025)) : col/max(max(col.r,max(col.g,col.b)),1e-3);
+      if(opaque(e)){ h=e; p=q+rd*e.t; }
+      else {
+        ro=q+rd*(e.t+0.002);
+        if(passes++<4) b--;
+        continue;
+      }
+    }
+    Surf s=surface(h,faceUV(p,h.n),rd);
+    bool listed = h.ent<0 && (mats[h.mat].flags&F_LIGHT)!=0u;
+    if(s.emis>0.0 && (showEmitters||!listed)) L+=T*s.alb*s.emis*4.0;
+    vec3 sv; vec3 po=p+h.n*0.002;
+    vec3 d=direct(po,s.n,sv);
+    L+=T*(s.alb*(1.0-s.metal)+s.f0*s.metal*0.5)*d;
+    T*=s.alb*s.ao + s.f0*s.metal*0.5;
+    ro=po; rd=cosineDir(s.n); showEmitters=false;
+  }
+  return L;
+}
+
+vec3 rayDir(vec2 ndc){ return uFwd + uRight*ndc.x + uUp*ndc.y; }
+
+float rasterDist(vec2 uv, vec3 rawDir){
+  float d=texture(uDepth,uv).r;
+  if(d<=0.0||d>=1.0) return 1e9;
+  float z = 0.05/(d<0.5 ? d : 1.0-d); // reversed or standard depth, far plane assumed distant
+  return z*length(rawDir);
+}
+
+void main(){
+  ivec2 px=ivec2(gl_GlobalInvocationID.xy), size=imageSize(oIrr);
+  if(any(greaterThanEqual(px,size))) return;
+  seed=uint(px.x)*1973u+uint(px.y)*9277u+uint(uFrame)*26699u;
+  vec2 uv=(vec2(px)+0.5)/vec2(size);
+  vec3 raw=rayDir(uv*2.0-1.0), rd=normalize(raw), ro=uCam;
+
+  vec3 irr=vec3(0), spec=vec3(0), alb=vec3(0), thr=vec3(1);
+  vec3 gn=vec3(0,1,0); float gt=1e9;
+
+  float rt=rasterDist(uv,raw);
+  uint medium=0u;
+  ivec3 cc=ivec3(floor(ro));
+  uint cm=voxel(cc);
+  if(cm!=0u && (mats[cm].flags&F_WATER)!=0u && (fract(ro.y)<WATER_TOP || voxel(cc+ivec3(0,1,0))==cm)) medium=cm;
+  Hit h=trace(ro,rd,min(rt+1.0,220.0),medium,false);
+  bool raster = rt<1e8 && rt < h.t-(0.06+rt*0.01);
+  if(raster && medium!=0u){
+    // never show the vanilla water surface from below (flowing water is lower than 8/9)
+    vec3 p=ro+rd*rt;
+    // far away surfaces can be outside the voxel window, so recognise them by their height
+    if(rt>24.0 && rd.y>0.0 && abs(fract(p.y)-WATER_TOP)<0.02+rt*0.0005) raster=false;
+    if(voxel(ivec3(floor(p)))==medium && voxel(ivec3(floor(p+vec3(0,0.6,0))))==0u){
+      raster=false;
+      for(int i=0;i<uEnts;i++) if(all(greaterThan(p,ents[i].mn.xyz-0.1))&&all(lessThan(p,ents[i].mx.xyz+0.1))) raster=true;
+    }
+  }
+
+  if(raster){
+    // entities, plants, torches, distant terrain: light the rasterised pixel
+    gt=rt; vec3 p=ro+rd*rt;
+    vec2 px1=vec2(1.0/float(size.x),0), py1=vec2(0,1.0/float(size.y));
+    vec3 r1=rayDir((uv+px1)*2.-1.), r2=rayDir((uv+py1)*2.-1.);
+    float t1=rasterDist(uv+px1,r1), t2=rasterDist(uv+py1,r2);
+    vec3 n=-rd;
+    if(t1<1e8&&t2<1e8){ vec3 c=cross(ro+normalize(r1)*t1-p, ro+normalize(r2)*t2-p); if(dot(c,c)>1e-14){ n=normalize(c); if(dot(n,rd)>0.) n=-n; } }
+    gn=n;
+    alb=lin(texture(uColor,uv).rgb)*1.2;
+    vec3 po=p+n*0.03 - rd*0.03, sv;
+    irr=direct(po,n,sv) + radiance(po,cosineDir(n),0,false);
+    if(medium!=0u){
+      irr+=uSkyCol*0.35;
+      vec3 k=exp(-rt*vec3(.10,.035,.022));
+      alb*=k; spec+=(1.0-k)*(uSkyCol*0.45+vec3(0.002,0.008,0.012));
+    }
+  } else {
+    float dist=0.0; bool first=true; bool done=false; bool inWater=false;
+    for(int i=0;i<5;i++){
+      if(medium!=0u){
+        h=trace(ro,rd,64.0,medium,false);
+        bool water=(mats[medium].flags&F_WATER)!=0u;
+        if(water){
+          vec3 k=exp(-min(h.t,64.0)*vec3(.10,.035,.022));
+          spec+=thr*(1.0-k)*(uSkyCol*0.45+vec3(0.002,0.008,0.012)); // light scattered in the water
+          thr*=k; inWater=true;
+        }
+        if(dot(h.n,h.n)<0.5){ done=true; break; } // still inside at the end of the ray
+        if(opaque(h)) medium=0u; // floor or wall under water: shade it below
+        else {
+          vec3 p=ro+rd*h.t;
+          vec3 n=h.n;
+          if(water && n.y<-.5){
+            n=-waveNormal(p.xz, h.t);
+            if(first){ gt=dist+h.t; gn=h.n; first=false; }
+          }
+          vec3 out_=refract(rd,n, water?1.33:1.5);
+          if(dot(out_,out_)<0.5){ dist+=h.t; rd=reflect(rd,n); if(dot(rd,h.n)<0.0) rd=reflect(rd,h.n); ro=p+h.n*0.002; continue; } // total internal reflection
+          out_=normalize(out_);
+          if(water && h.n.y<-.5){
+            float F=fresnel(vec3(0.02),dot(out_,-n)).x;
+            vec3 back=reflect(rd,n); if(dot(back,h.n)<0.0) back=reflect(back,h.n);
+            spec+=thr*F*radiance(p+h.n*0.002,back,0,true);
+            thr*=(1.0-F)*vec3(0.86,0.96,1.0);
+          }
+          rd=out_; ro=p-h.n*0.002; dist+=h.t; medium=0u; continue;
+        }
+      } else if(i>0) h=trace(ro,rd,200.0,0u,true);
+      if(!isHit(h)){ spec+=thr*sky(ro,rd); done=true; break; }
+      vec3 p=ro+rd*h.t; dist+=h.t;
+      uint f=h.ent<0?mats[h.mat].flags:0u;
+      if((f&(F_GLASS|F_WATER))!=0u){
+        bool water=(f&F_WATER)!=0u;
+        vec3 n=h.n;
+        if(water && n.y>.5) n=waveNormal(p.xz, dist);
+        if(first){ gt=dist; gn=h.n; first=false; }
+        float F=fresnel(vec3(water?0.02:0.04),dot(-rd,n)).x;
+        vec3 rr=reflect(rd,n);
+        spec+=thr*F*radiance(p+h.n*0.002, rr, 0, true);
+        thr*=1.0-F;
+        vec4 tex=textureLod(uAlbedo,vec3(faceUV(p,h.n),mats[h.mat].face[faceIndex(h.n)]),0.0);
+        if(!water){ vec3 col=lin(textureLod(uAlbedo,vec3(.5,.5,mats[h.mat].face[0]),8.0).rgb); thr*=mix(vec3(1),col/max(max(col.r,max(col.g,col.b)),1e-3),0.85);
+          if(tex.a>0.9) thr*=lin(tex.rgb)*0.5+0.5; } // frame of the pane stays visible
+        vec3 rf=refract(rd,n,water?1.0/1.33:1.0/1.5);
+        rd=normalize(rf); medium=h.mat; ro=p-h.n*0.002;
+        continue;
+      }
+      vec2 tuv=faceUV(p,h.n);
+      bool shaded=false;
+      if(uParallax>0 && h.ent<0 && (f&F_CUTOUT)==0u && dist<32.0){
+        float layer=float(mats[h.mat].face[faceIndex(h.n)]), depth;
+        tuv=parallax(tuv,rd,h.n,layer,depth);
+        shaded=parallaxShadow(tuv,depth,h.n,layer);
+      }
+      Surf s=surface(h,tuv,rd);
+      if(first){ gt=dist; gn=h.n; first=false; }
+      vec3 po=p+h.n*0.002, v=-rd, sv;
+      irr=direct(po,s.n,sv);
+      vec3 ind=radiance(po,cosineDir(s.n),uBounces-1,false);
+      irr+=ind*s.ao;
+      if(inWater) irr+=uSkyCol*0.35*s.ao; // soft ambient light under water
+      alb=thr*s.alb*(1.0-s.metal);
+      if(shaded){ // kept in the albedo so that the denoiser does not blur it away
+        float sunL=luma(uSunCol)*max(dot(s.n,uSunDir),0.0)*luma(sv);
+        alb*=1.0-0.7*sunL/(sunL+luma(uSkyCol)*0.6+0.05);
+        sv=vec3(0);
+      }
+      spec+=thr*s.alb*s.emis*4.0;
+      vec3 F=fresnel(s.f0,dot(s.n,v));
+      if(s.rough<0.45){
+        vec3 r=ggxDir(s.n,v,s.rough); if(dot(r,h.n)<=0.0) r=reflect(rd,h.n);
+        spec+=thr*F*radiance(po,r,0,true)*(1.0-s.rough);
+      } else spec+=thr*F*ind*0.5;
+      // sun highlight
+      vec3 hv=normalize(v+uSunDir); float a2=pow(max(s.rough,0.08),2.0), nh=max(dot(s.n,hv),0.0);
+      float D=a2/(PI*pow(nh*nh*(a2-1.0)+1.0,2.0));
+      spec+=thr*F*uSunCol*sv*min(D*0.25,20.0)*max(dot(s.n,uSunDir),0.0);
+      done=true; break;
+    }
+    if(!done) spec+=thr*sky(ro,rd);
+    if(gt>1e8) spec=min(spec,vec3(40));
+  }
+
+  irr=min(irr,vec3(20)); spec=min(spec,vec3(40));
+  if(any(isnan(irr))) irr=vec3(0);
+  if(any(isnan(spec))) spec=vec3(0);
+
+  // temporal reprojection
+  vec3 P=uCam+raw/length(raw)*min(gt,1e4);
+  vec3 q=P-uPCam; float z=dot(q,uPFwd);
+  float count=1.0; vec3 oi=irr, os=spec;
+  if(uReset<0.5 && z>0.05){
+    vec2 puv=vec2(dot(q,uPRight)/dot(uPRight,uPRight), dot(q,uPUp)/dot(uPUp,uPUp))/z*0.5+0.5;
+    if(all(greaterThan(puv,vec2(0)))&&all(lessThan(puv,vec2(1)))){
+      vec4 g=texture(hGeo,puv);
+      float want=min(length(q),1e4), got=min(g.w,1e4);
+      if(abs(want-got)<0.05*want+0.1 && dot(g.xyz,gn)>0.8){
+        vec4 hi=texture(hIrr,puv);
+        count=min(hi.a+1.0, raster?8.0:32.0);
+        oi=mix(hi.rgb,irr,1.0/count);
+        os=mix(texture(hSpec,puv).rgb,spec,max(1.0/count,0.15));
+      }
+    }
+  }
+  imageStore(oIrr,px,vec4(oi,count));
+  imageStore(oSpec,px,vec4(os,1));
+  imageStore(oAlb,px,vec4(alb,raster?1.0:0.0));
+  imageStore(oGeo,px,vec4(gn,min(gt,1e9)));
+}

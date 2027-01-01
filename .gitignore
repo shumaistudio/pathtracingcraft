@@ -1,0 +1,15 @@
+# Gradleのキャッシュやビルド成果物
+.gradle/
+build/
+
+# IDE（開発ソフト）の設定ファイル
+.idea/
+*.iml
+.vscode/
+.settings/
+.project
+.classpath
+
+# OSが自動生成するファイル
+.DS_Store
+Thumbs.db
