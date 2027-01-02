@@ -10,9 +10,9 @@ import net.fabricmc.loader.api.FabricLoader;
 
 public class Config {
     public enum Preset {
-        HIGH("高", 0.67f, 2, 4, 192, 128, 48),
-        MEDIUM("中", 0.5f, 1, 3, 128, 64, 24),
-        LOW("低", 0.35f, 1, 2, 80, 32, 12);
+        HIGH("高", 0.67f, 2, 5, 192, 128, 48),
+        MEDIUM("中", 0.5f, 1, 4, 128, 64, 24),
+        LOW("低", 0.35f, 1, 3, 80, 32, 12);
 
         final String label;
         final float scale;
@@ -34,6 +34,8 @@ public class Config {
     public boolean frameSkip = false;
     public boolean upscale = true;
     public boolean parallax = true;
+    public boolean entityShadows = true;
+    public boolean specialShadows = false; // fences, flowers, vines...
     public boolean autoScale = true; // adjust resolution to hold ~35 FPS
 
     private static Path path() {
@@ -50,6 +52,8 @@ public class Config {
             c.frameSkip = Boolean.parseBoolean(p.getProperty("frameSkip", "false"));
             c.upscale = Boolean.parseBoolean(p.getProperty("upscale", "true"));
             c.parallax = Boolean.parseBoolean(p.getProperty("parallax", "true"));
+            c.entityShadows = Boolean.parseBoolean(p.getProperty("entityShadows", "true"));
+            c.specialShadows = Boolean.parseBoolean(p.getProperty("specialShadows", "false"));
             c.autoScale = Boolean.parseBoolean(p.getProperty("autoScale", "true"));
         } catch (IOException | IllegalArgumentException ignored) {
             // first start or broken file: keep defaults
@@ -64,6 +68,8 @@ public class Config {
         p.setProperty("frameSkip", "" + frameSkip);
         p.setProperty("upscale", "" + upscale);
         p.setProperty("parallax", "" + parallax);
+        p.setProperty("entityShadows", "" + entityShadows);
+        p.setProperty("specialShadows", "" + specialShadows);
         p.setProperty("autoScale", "" + autoScale);
         try (Writer w = Files.newBufferedWriter(path())) {
             p.store(w, "PathtracingCraft");

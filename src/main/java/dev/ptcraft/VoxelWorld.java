@@ -15,7 +15,8 @@ import org.lwjgl.opengl.GL43C;
 /** 128^3 block window around the camera, stored toroidally and refreshed a few sections per frame. */
 final class VoxelWorld {
     static final int N = 128, S = N / 16;
-    final int voxels, bricks;
+    final int voxels, bricks, offsets;
+    private final ByteBuffer shift = BufferUtils.createByteBuffer(4096);
     private final long[] tag = new long[S * S * S];
     private final List<float[]>[] lights;
     private final ShortBuffer scratch = BufferUtils.createShortBuffer(4096);
@@ -31,6 +32,8 @@ final class VoxelWorld {
         Arrays.fill(tag, Long.MIN_VALUE);
         voxels = texture(GL43C.GL_R16UI, N);
         bricks = texture(GL43C.GL_R8UI, S);
+        offsets = texture(GL43C.GL_R8UI, N);
+        org.lwjgl.opengl.GL44C.glClearTexImage(offsets, 0, GL43C.GL_RED_INTEGER, GL43C.GL_UNSIGNED_BYTE, (ByteBuffer) null);
         org.lwjgl.opengl.GL44C.glClearTexImage(voxels, 0, GL43C.GL_RED_INTEGER, GL43C.GL_UNSIGNED_SHORT, (ByteBuffer) null);
         org.lwjgl.opengl.GL44C.glClearTexImage(bricks, 0, GL43C.GL_RED_INTEGER, GL43C.GL_UNSIGNED_BYTE, (ByteBuffer) null);
         List<int[]> o = new ArrayList<>();
@@ -54,7 +57,10 @@ final class VoxelWorld {
 
     private void clearSlot(int sx, int sy, int sz, int slot) {
         scratch.clear();
-        for (int i = 0; i < 4096; i++) scratch.put((short) 0);
+        for (int i = 0; i < 4096; i++) {
+            scratch.put((short) 0);
+            shift.put(i, (byte) 0);
+        }
         upload(sx, sy, sz, false);
         lights[slot].clear();
     }
@@ -64,6 +70,10 @@ final class VoxelWorld {
         GL43C.glBindTexture(GL43C.GL_TEXTURE_3D, voxels);
         GL43C.glTexSubImage3D(GL43C.GL_TEXTURE_3D, 0, (sx & 7) * 16, (sy & 7) * 16, (sz & 7) * 16, 16, 16, 16,
                 GL43C.GL_RED_INTEGER, GL43C.GL_UNSIGNED_SHORT, scratch);
+        GL43C.glBindTexture(GL43C.GL_TEXTURE_3D, offsets);
+        shift.position(0).limit(4096);
+        GL43C.glTexSubImage3D(GL43C.GL_TEXTURE_3D, 0, (sx & 7) * 16, (sy & 7) * 16, (sz & 7) * 16, 16, 16, 16,
+                GL43C.GL_RED_INTEGER, GL43C.GL_UNSIGNED_BYTE, shift);
         one.put(0, (byte) (used ? 1 : 0));
         GL43C.glBindTexture(GL43C.GL_TEXTURE_3D, bricks);
         GL43C.glTexSubImage3D(GL43C.GL_TEXTURE_3D, 0, sx & 7, sy & 7, sz & 7, 1, 1, 1,
@@ -118,14 +128,22 @@ final class VoxelWorld {
         for (int z = 0; z < 16; z++) for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) {
             pos.set(sx * 16 + x, sy * 16 + y, sz * 16 + z);
             int id = mats.get(section.getBlockState(x, y, z), level, pos);
-            float[] c = mats.light(Math.abs(id));
+            float[] c = mats.light(id);
+            int packed = 0;
+            if (mats.offsets(id)) {
+                double[] o = Materials.offset(section.getBlockState(x, y, z), pos);
+                int ix = (int) Math.max(0, Math.min(15, Math.round((o[0] + .25) * 30)));
+                int iz = (int) Math.max(0, Math.min(15, Math.round((o[1] + .25) * 30)));
+                packed = ix | iz << 4;
+            }
+            shift.put(x + y * 16 + z * 256, (byte) packed);
             // skip buried emitters such as the inside of a lava lake
-            if (c != null && (id < 0 || level.getBlockState(pos.above()).getLightEmission() == 0)) {
-                lights[slot].add(new float[] { pos.getX() + .5f, pos.getY() + (id < 0 ? .65f : .5f), pos.getZ() + .5f,
-                        id < 0 ? .15f : 1.05f, c[0], c[1], c[2], c[3] * 7f });
+            if (c != null && (mats.small(id) || level.getBlockState(pos.above()).getLightEmission() == 0)) {
+                lights[slot].add(new float[] { pos.getX() + .5f, pos.getY() + (mats.small(id) ? .65f : .5f), pos.getZ() + .5f,
+                        mats.small(id) ? .15f : 1.05f, c[0], c[1], c[2], c[3] * 7f });
             }
             if (id > 0) used = true;
-            scratch.put((short) Math.max(0, id));
+            scratch.put((short) id);
         }
         upload(sx, sy, sz, used);
         tag[slot] = SectionPos.asLong(sx, sy, sz);
@@ -140,6 +158,6 @@ final class VoxelWorld {
     }
 
     void close() {
-        GL43C.glDeleteTextures(new int[] { voxels, bricks });
+        GL43C.glDeleteTextures(new int[] { voxels, bricks, offsets });
     }
 }

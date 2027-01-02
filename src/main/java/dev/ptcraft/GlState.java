@@ -4,11 +4,11 @@ import static org.lwjgl.opengl.GL43C.*;
 
 /** Saves everything we touch, so that Minecraft's own cached GL state stays correct. */
 final class GlState {
-    private static final int UNITS = 10;
+    private static final int UNITS = 12;
     private final int program = glGetInteger(GL_CURRENT_PROGRAM);
     private final int active = glGetInteger(GL_ACTIVE_TEXTURE);
     private final int[] tex2d = new int[UNITS], texArr = new int[UNITS], tex3d = new int[UNITS], sampler = new int[UNITS];
-    private final int[] ssbo = new int[3];
+    private final int[] ssbo = new int[5];
     private final int ssboGeneric = glGetInteger(GL_SHADER_STORAGE_BUFFER_BINDING);
     private final int readFbo = glGetInteger(GL_READ_FRAMEBUFFER_BINDING);
     private final int drawFbo = glGetInteger(GL_DRAW_FRAMEBUFFER_BINDING);
@@ -28,7 +28,7 @@ final class GlState {
             glBindSampler(i, 0);
         }
         glActiveTexture(GL_TEXTURE0);
-        for (int i = 0; i < 3; i++) ssbo[i] = glGetIntegeri(GL_SHADER_STORAGE_BUFFER_BINDING, i);
+        for (int i = 0; i < 5; i++) ssbo[i] = glGetIntegeri(GL_SHADER_STORAGE_BUFFER_BINDING, i);
         for (int i = 0; i < UNPACK.length; i++) {
             unpack[i] = glGetInteger(UNPACK[i]);
             glPixelStorei(UNPACK[i], i == 0 ? 1 : 0);
@@ -46,7 +46,7 @@ final class GlState {
             glBindSampler(i, sampler[i]);
         }
         glActiveTexture(active);
-        for (int i = 0; i < 3; i++) glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, ssbo[i]);
+        for (int i = 0; i < 5; i++) glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, ssbo[i]);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssboGeneric);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, readFbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFbo);

@@ -26,9 +26,13 @@ import org.lwjgl.opengl.GL43C;
 /** Turns block states into GPU materials, reading textures (and LabPBR _n/_s maps) from the active resource packs. */
 final class Materials {
     static final int SIZE = 32, MAX_LAYERS = 1536, MAX_MATS = 16384, STRIDE = 12;
-    static final int GLASS = 1, WATER = 2, CUTOUT = 4, TINT = 8, LIGHT = 16, SHAPE = 32, TWOBOX = 64;
+    static final int GLASS = 1, WATER = 2, CUTOUT = 4, TINT = 8, LIGHT = 16, SHAPE = 32, TWOBOX = 64, THIN = 128, MODEL = 256;
+    static final int MAX_ELEMS = 16384;
 
-    final int albedo, normal, spec, buffer;
+    final int albedo, normal, spec, buffer, elements;
+    private final boolean[] small = new boolean[MAX_MATS];
+    private final boolean[] offsets = new boolean[MAX_MATS];
+    private int nextElem;
     private final Map<BlockState, Integer> ids = new HashMap<>();
     private final Map<String, Integer> layers = new HashMap<>();
     private final float[][] lightColor = new float[MAX_MATS][];
@@ -38,6 +42,9 @@ final class Materials {
         albedo = array();
         normal = array();
         spec = array();
+        elements = GL43C.glGenBuffers();
+        GL43C.glBindBuffer(GL43C.GL_SHADER_STORAGE_BUFFER, elements);
+        GL43C.glBufferData(GL43C.GL_SHADER_STORAGE_BUFFER, (long) MAX_ELEMS * ModelShapes.INTS * 4, GL43C.GL_STATIC_DRAW);
         buffer = GL43C.glGenBuffers();
         GL43C.glBindBuffer(GL43C.GL_SHADER_STORAGE_BUFFER, buffer);
         GL43C.glBufferData(GL43C.GL_SHADER_STORAGE_BUFFER, (long) MAX_MATS * STRIDE * 4, GL43C.GL_DYNAMIC_DRAW);
@@ -56,6 +63,55 @@ final class Materials {
     /** Average light colour of an emitting material, or null. */
     float[] light(int id) {
         return lightColor[id];
+    }
+
+    /** A light source that is not a cube (torch, lantern). */
+    boolean small(int id) {
+        return small[id];
+    }
+
+    /** Flowers and grass are shifted randomly inside their block. */
+    boolean offsets(int id) {
+        return offsets[id];
+    }
+
+    /** A block that is drawn by the rasteriser; its model is only used for shadows. */
+    private int modelMaterial(BlockState state, BlockGetter level, BlockPos pos, Identifier key) {
+        int first = nextElem, count = 0;
+        try {
+            for (int[] e : ModelShapes.build(key.getNamespace(), key.getPath(), state.toString(), this::layer)) {
+                if (nextElem >= MAX_ELEMS) break;
+                GL43C.glBindBuffer(GL43C.GL_SHADER_STORAGE_BUFFER, elements);
+                GL43C.glBufferSubData(GL43C.GL_SHADER_STORAGE_BUFFER, (long) nextElem * ModelShapes.INTS * 4, e);
+                nextElem++;
+                count++;
+            }
+        } catch (Exception e) {
+            PathtracingCraft.LOG.debug("no model shadow for {}", key, e);
+        }
+        int[] data = new int[STRIDE];
+        data[6] = MODEL;
+        data[8] = first;
+        data[9] = count;
+        GL43C.glBindBuffer(GL43C.GL_SHADER_STORAGE_BUFFER, buffer);
+        GL43C.glBufferSubData(GL43C.GL_SHADER_STORAGE_BUFFER, (long) nextMat * STRIDE * 4, data);
+        offsets[nextMat] = offset(state, pos)[0] != 0;
+        return nextMat++;
+    }
+
+    /** Random x/z shift of this block at this position, looked up at run time. */
+    static double[] offset(BlockState state, BlockPos pos) {
+        try {
+            for (var m : state.getClass().getMethods()) {
+                if (m.getName().equals("getOffset") && m.getParameterCount() == 1) {
+                    var v = (net.minecraft.world.phys.Vec3) m.invoke(state, pos);
+                    return new double[] { v.x, v.z };
+                }
+            }
+        } catch (Exception ignored) {
+            // without the offset the shadow sits in the middle of the block
+        }
+        return new double[] { 0, 0 };
     }
 
     /** 0 means "not in the ray traced world" (drawn by the vanilla rasteriser only). */
@@ -92,13 +148,27 @@ final class Materials {
                 && boxes.get(0).getYsize() > .99 && boxes.get(0).getZsize() > .99);
         boolean partial = !full && (name.endsWith("_slab") || name.endsWith("_stairs") || name.endsWith("_carpet")
                 || name.equals("snow") || name.equals("farmland") || name.equals("dirt_path"));
+        boolean pane = name.endsWith("glass_pane");
+        if (pane) {
+            // two thin boxes built from the connections; the vanilla outline can need more than two
+            String s = state.toString();
+            boolean n = s.contains("north=true"), so = s.contains("south=true");
+            boolean w = s.contains("west=true"), ea = s.contains("east=true");
+            List<AABB> arms = new java.util.ArrayList<>();
+            if (n || so) arms.add(new AABB(7 / 16d, 0, n ? 0 : 7 / 16d, 9 / 16d, 1, so ? 1 : 9 / 16d));
+            if (w || ea) arms.add(new AABB(w ? 0 : 7 / 16d, 0, 7 / 16d, ea ? 1 : 9 / 16d, 1, 9 / 16d));
+            if (arms.isEmpty()) arms.add(new AABB(7 / 16d, 0, 7 / 16d, 9 / 16d, 1, 9 / 16d));
+            boxes = arms;
+            partial = true;
+            flags |= THIN | GLASS;
+        }
         boolean wet = state.toString().contains("waterlogged=true") || name.equals("seagrass")
                 || name.equals("tall_seagrass") || name.equals("kelp") || name.equals("kelp_plant")
                 || name.equals("bubble_column");
         // plants inside water must not leave air holes in the water
         if (!full && !partial && wet && emission == 0) return waterMaterial();
-        // small light sources (torch, lantern...) stay rasterised but still emit light
-        if (!full && !partial && emission == 0) return 0;
+        // plants, fences, vines... stay rasterised; their models only cast shadows
+        if (!full && !partial && emission == 0) return modelMaterial(state, level, pos, key);
         // one id for every water level, otherwise each level looks like a separate body of water
         if (water) return waterMaterial();
         if (name.endsWith("glass") || name.equals("ice")) flags |= GLASS;
@@ -123,7 +193,12 @@ final class Materials {
             lightColor[nextMat] = c;
         }
         if (!full && !partial) {
-            return -(nextMat++); // negative: light only
+            // small light sources (torch, lantern...) stay rasterised but still emit light
+            small[nextMat] = true;
+            data[6] = MODEL;
+            GL43C.glBindBuffer(GL43C.GL_SHADER_STORAGE_BUFFER, buffer);
+            GL43C.glBufferSubData(GL43C.GL_SHADER_STORAGE_BUFFER, (long) nextMat * STRIDE * 4, data);
+            return nextMat++;
         }
         if (partial) {
             if (boxes.isEmpty()) return 0;
@@ -236,7 +311,7 @@ final class Materials {
         return v;
     }
 
-    private static JsonObject json(String ns, String path) throws Exception {
+    static JsonObject json(String ns, String path) throws Exception {
         var res = Minecraft.getInstance().getResourceManager()
                 .getResource(Identifier.fromNamespaceAndPath(ns, path)).orElseThrow();
         try (var r = new InputStreamReader(res.open(), StandardCharsets.UTF_8)) {
@@ -313,5 +388,6 @@ final class Materials {
     void close() {
         GL43C.glDeleteTextures(new int[] { albedo, normal, spec });
         GL43C.glDeleteBuffers(buffer);
+        GL43C.glDeleteBuffers(elements);
     }
 }

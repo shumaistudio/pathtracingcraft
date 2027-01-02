@@ -9,20 +9,19 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
-import net.minecraft.world.entity.Entity;
-import net.minecraft.world.phys.AABB;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
 public final class Renderer {
-    private static final int MAX_ENTS = 64;
-
+    private final EntityShapes shapes = new EntityShapes();
+    private int cubeBuf;
     private int trace, denoise, composite;
     private Materials materials;
     private VoxelWorld world;
     private ClientLevel level;
     private int lightBuf, entBuf, blitFbo, output, width, height, tw, th, frame, ping;
-    private final int[] irr = new int[2], spec = new int[2], geo = new int[2], filter = new int[2];
+    private final int[] irr = new int[2], spec = new int[2], geo = new int[2], filter = new int[2], mom = new int[2];
+    private int specFiltered;
     private int albedo;
     private final int[] queries = new int[2];
     private boolean queryPending, reset = true, failed, reloadRequested;
@@ -106,7 +105,7 @@ public final class Renderer {
         glUseProgram(composite);
         int result = cfg.preset.denoise % 2 == 0 ? filter[1] : filter[0];
         bind(0, GL_TEXTURE_2D, result);
-        bind(1, GL_TEXTURE_2D, spec[ping]);
+        bind(1, GL_TEXTURE_2D, specFiltered);
         bind(2, GL_TEXTURE_2D, albedo);
         bind(3, GL_TEXTURE_2D, geo[ping]);
         bind(4, GL_TEXTURE_2D, depth);
@@ -126,7 +125,7 @@ public final class Renderer {
         glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         glDeleteFramebuffers(dst);
         frame++;
-        status = String.format("内部解像度 %dx%d / PT %.1f ms", tw, th, gpuMs);
+        status = String.format("%dx%d / PT %.1f ms / 影 モデル%d 箱%d", tw, th, gpuMs, shapes.modelled, shapes.boxed);
     }
 
     private void trace(Minecraft mc, Config cfg, int color, int depth, double px, double py, double pz,
@@ -141,18 +140,15 @@ public final class Renderer {
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, lightBuf);
         glBufferData(GL_SHADER_STORAGE_BUFFER, l, GL_STREAM_DRAW);
 
-        float[] e = new float[MAX_ENTS * 8];
-        int count = 0;
-        for (Entity entity : level.entitiesForRendering()) {
-            if (count == MAX_ENTS) break;
-            if (entity.isInvisible() || entity.distanceToSqr(px, py, pz) > 32 * 32) continue;
-            AABB b = entity.getBoundingBox().deflate(0.08);
-            int o = count++ * 8;
-            e[o] = (float) (b.minX - world.originX); e[o + 1] = (float) (b.minY - world.originY); e[o + 2] = (float) (b.minZ - world.originZ);
-            e[o + 4] = (float) (b.maxX - world.originX); e[o + 5] = (float) (b.maxY - world.originY); e[o + 6] = (float) (b.maxZ - world.originZ);
+        if (cfg.entityShadows) {
+            shapes.collect(mc, level, px, py, pz, world.originX, world.originY, world.originZ);
+        } else {
+            shapes.count = shapes.cubeCount = shapes.modelled = shapes.boxed = 0;
         }
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, entBuf);
-        glBufferData(GL_SHADER_STORAGE_BUFFER, e, GL_STREAM_DRAW);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, shapes.ents, GL_STREAM_DRAW);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, cubeBuf);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, shapes.cubes, GL_STREAM_DRAW);
 
         int prev = ping;
         ping ^= 1;
@@ -168,13 +164,19 @@ public final class Renderer {
         bind(7, GL_TEXTURE_2D, irr[prev]);
         bind(8, GL_TEXTURE_2D, spec[prev]);
         bind(9, GL_TEXTURE_2D, geo[prev]);
+        bind(10, GL_TEXTURE_2D, mom[prev]);
+        bind(11, GL_TEXTURE_3D, world.offsets);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, materials.buffer);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, lightBuf);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, entBuf);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, cubeBuf);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, materials.elements);
+        glUniform1i(loc(trace, "uModelShadows"), cfg.specialShadows ? 1 : 0);
         glBindImageTexture(0, irr[ping], 0, false, 0, GL_WRITE_ONLY, GL_RGBA16F);
         glBindImageTexture(1, spec[ping], 0, false, 0, GL_WRITE_ONLY, GL_RGBA16F);
         glBindImageTexture(2, albedo, 0, false, 0, GL_WRITE_ONLY, GL_RGBA16F);
         glBindImageTexture(3, geo[ping], 0, false, 0, GL_WRITE_ONLY, GL_RGBA32F);
+        glBindImageTexture(4, mom[ping], 0, false, 0, GL_WRITE_ONLY, GL_RGBA16F);
 
         camera(trace, "u", rx, ry, rz, vec(fwd), vec(right), vec(up));
         camera(trace, "uP", (float) (tPos[0] - world.originX), (float) (tPos[1] - world.originY),
@@ -204,7 +206,7 @@ public final class Renderer {
 
         glUniform1i(loc(trace, "uFrame"), frame);
         glUniform1i(loc(trace, "uLights"), lights.size());
-        glUniform1i(loc(trace, "uEnts"), count);
+        glUniform1i(loc(trace, "uEnts"), shapes.count);
         glUniform1i(loc(trace, "uBounces"), cfg.preset.bounces);
         glUniform1i(loc(trace, "uSteps"), cfg.preset.steps);
         glUniform1i(loc(trace, "uParallax"), cfg.parallax ? cfg.preset.parallax : 0);
@@ -216,6 +218,16 @@ public final class Renderer {
         glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
 
         glUseProgram(denoise);
+        // one small pass for glossy reflections
+        bind(0, GL_TEXTURE_2D, spec[ping]);
+        bind(1, GL_TEXTURE_2D, geo[ping]);
+        bind(2, GL_TEXTURE_2D, mom[ping]);
+        glBindImageTexture(0, specFiltered, 0, false, 0, GL_WRITE_ONLY, GL_RGBA16F);
+        glUniform1i(loc(denoise, "uStep"), 1);
+        glUniform1i(loc(denoise, "uMode"), 1);
+        dispatch(tw, th);
+        glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+        glUniform1i(loc(denoise, "uMode"), 0);
         int in = irr[ping];
         for (int i = 0; i < cfg.preset.denoise; i++) {
             bind(0, GL_TEXTURE_2D, in);
@@ -223,8 +235,10 @@ public final class Renderer {
             glBindImageTexture(0, filter[i & 1], 0, false, 0, GL_WRITE_ONLY, GL_RGBA16F);
             glUniform1i(loc(denoise, "uStep"), 1 << i);
             dispatch(tw, th);
-            glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+            glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
             in = filter[i & 1];
+            // SVGF feeds the first filtered result back as the history of the next frame
+            if (i == 0) glCopyImageSubData(in, GL_TEXTURE_2D, 0, 0, 0, 0, irr[ping], GL_TEXTURE_2D, 0, 0, 0, 0, tw, th, 1);
         }
 
         tPos[0] = px; tPos[1] = py; tPos[2] = pz;
@@ -249,6 +263,7 @@ public final class Renderer {
         composite = program("composite");
         lightBuf = glGenBuffers();
         entBuf = glGenBuffers();
+        cubeBuf = glGenBuffers();
         blitFbo = glGenFramebuffers();
         glGenQueries(queries);
     }
@@ -283,16 +298,18 @@ public final class Renderer {
 
     private void allocate(int w, int h, int nw, int nh) {
         if (output != 0) {
-            glDeleteTextures(new int[] { output, albedo, irr[0], irr[1], spec[0], spec[1], geo[0], geo[1], filter[0], filter[1] });
+            glDeleteTextures(new int[] { output, albedo, irr[0], irr[1], spec[0], spec[1], geo[0], geo[1], filter[0], filter[1], mom[0], mom[1], specFiltered });
         }
         width = w; height = h; tw = nw; th = nh;
         output = texture(GL_RGBA8, w, h, GL_NEAREST);
         albedo = texture(GL_RGBA16F, nw, nh, GL_NEAREST);
+        specFiltered = texture(GL_RGBA16F, nw, nh, GL_NEAREST);
         for (int i = 0; i < 2; i++) {
             irr[i] = texture(GL_RGBA16F, nw, nh, GL_LINEAR);
             spec[i] = texture(GL_RGBA16F, nw, nh, GL_LINEAR);
             geo[i] = texture(GL_RGBA32F, nw, nh, GL_NEAREST);
             filter[i] = texture(GL_RGBA16F, nw, nh, GL_NEAREST);
+            mom[i] = texture(GL_RGBA16F, nw, nh, GL_NEAREST);
         }
         reset = true;
     }
